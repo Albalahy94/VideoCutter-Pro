@@ -12,13 +12,29 @@ interface UrlImportModalProps {
   onVideoImported: (file: File, duration: number) => void;
 }
 
-interface VideoMetadata {
+interface PlaylistEntry {
+  id: string;
   title: string;
+  url: string;
   duration: number;
   duration_formatted: string;
   thumbnail: string | null;
-  uploader: string;
+  referer?: string;
+}
+
+interface VideoMetadata {
+  is_playlist?: boolean;
+  title?: string;
+  playlist_title?: string;
+  total_count?: number;
+  duration?: number;
+  duration_formatted?: string;
+  thumbnail?: string | null;
+  uploader?: string;
   platform: string;
+  resolved_url?: string;
+  referer?: string;
+  entries?: PlaylistEntry[];
 }
 
 export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportModalProps) {
@@ -27,12 +43,14 @@ export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportMo
   const [url, setUrl] = useState('');
   const [isChecking, setIsChecking] = useState(false);
   const [metadata, setMetadata] = useState<VideoMetadata | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [quality, setQuality] = useState<'auto' | '1080p' | '720p' | '480p' | 'audio'>('auto');
   const [autoSaveToDevice, setAutoSaveToDevice] = useState(true);
   
   const [isDownloading, setIsDownloading] = useState(false);
   const [progress, setProgress] = useState(0);
   const [statusStep, setStatusStep] = useState('');
+  const [batchLabel, setBatchLabel] = useState<string | null>(null);
   const [speed, setSpeed] = useState<string | null>(null);
   const [eta, setEta] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -43,6 +61,8 @@ export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportMo
     if (isOpen) {
       setUrl('');
       setMetadata(null);
+      setSelectedIds(new Set());
+      setBatchLabel(null);
       setError(null);
       setIsChecking(false);
       setIsDownloading(false);
@@ -96,12 +116,17 @@ export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportMo
         throw new Error(data.error || (isRtl ? 'تعذر جلب تفاصيل الفيديو من هذا الرابط.' : 'Could not fetch video info from URL.'));
       }
 
-      // Duration validation: max 2 hours (7200 seconds)
-      if (data.duration && data.duration > 7200) {
+      // Single video duration validation: max 2 hours (7200 seconds)
+      if (!data.is_playlist && data.duration && data.duration > 7200) {
         throw new Error(isRtl ? 'عذراً، مدة الفيديو تتجاوز ساعتين (الحد الأقصى المسموح به للاستيراد هو 120 دقيقة حفاظاً على استقرار السيرفر).' : 'Video exceeds maximum allowed limit of 2 hours.');
       }
 
       setMetadata(data);
+      if (data.is_playlist && Array.isArray(data.entries)) {
+        setSelectedIds(new Set(data.entries.map((e: PlaylistEntry) => e.id)));
+      } else {
+        setSelectedIds(new Set());
+      }
     } catch (err: any) {
       console.error('Fetch info error:', err);
       setError(err.message || (isRtl ? 'حدث خطأ أثناء فحص الرابط.' : 'An error occurred while inspecting the URL.'));
@@ -110,189 +135,232 @@ export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportMo
     }
   };
 
+  const toggleSelectEntry = (id: string) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    const entries = metadata?.entries || [];
+    if (selectedIds.size === entries.length) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(entries.map(e => e.id)));
+    }
+  };
+
+  const importSingleItem = async (
+    targetUrl: string,
+    fallbackTitle: string,
+    fallbackDuration: number,
+    referer?: string,
+    prefixLabel?: string
+  ) => {
+    const prefix = prefixLabel ? `${prefixLabel} ` : '';
+    setProgress(5);
+    setSpeed(null);
+    setEta(null);
+    setStatusStep(`${prefix}${isRtl ? 'جاري بدء مهمة التحميل في السيرفر...' : 'Starting download on server...'}`);
+
+    const startResp = await fetch('/api/video/import-start', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+        'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content || ''
+      },
+      body: JSON.stringify({
+        url: targetUrl.trim(),
+        quality,
+        ...(referer ? { referer } : {})
+      })
+    });
+
+    const startData = await startResp.json();
+    if (!startResp.ok || !startData.job_id) {
+      throw new Error(startData.error || (isRtl ? 'تعذر بدء تحميل الفيديو من السيرفر.' : 'Failed to start download job.'));
+    }
+
+    const jobId = startData.job_id;
+    let isDone = false;
+    const startTime = Date.now();
+    const maxWaitMs = 15 * 60 * 1000;
+    let completedData: any = null;
+
+    while (!isDone) {
+      if (Date.now() - startTime > maxWaitMs) {
+        throw new Error(isRtl ? 'استغرق تحميل الفيديو وقتاً أطول من المتوقع.' : 'Video download timed out.');
+      }
+
+      await new Promise(r => setTimeout(r, 1500));
+
+      try {
+        const pollResp = await fetch(`/api/video/import-status/${jobId}`);
+        if (!pollResp.ok) throw new Error(`HTTP ${pollResp.status}`);
+
+        const pollData = await pollResp.json();
+        setRetryNotice(null);
+
+        if (pollData.status === 'completed') {
+          isDone = true;
+          completedData = pollData;
+          setProgress(100);
+          setStatusStep(`${prefix}${isRtl ? 'اكتمل التحميل! جاري استلام الملف للمحرر...' : 'Download completed! Transferring to editor...'}`);
+          break;
+        }
+
+        if (pollData.status === 'failed') {
+          throw new Error(pollData.error || (isRtl ? 'فشل تحميل الفيديو في السيرفر.' : 'Server failed to download video.'));
+        }
+
+        setProgress(pollData.progress || 15);
+        if (pollData.step) setStatusStep(`${prefix}${pollData.step}`);
+        if (pollData.speed) setSpeed(pollData.speed);
+        if (pollData.eta) setEta(pollData.eta);
+      } catch (pollErr: any) {
+        console.warn('Polling network fluctuation:', pollErr);
+        setRetryNotice(isRtl ? 'انقطع الاتصال مؤقتاً، السيرفر يواصل التحميل وجاري استئناف المتابعة...' : 'Connection dropped, server continues downloading. Reconnecting...');
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    }
+
+    let videoBlob: Blob | null = null;
+    let finalFileName = completedData?.output_file || (fallbackTitle ? `${fallbackTitle}.mp4` : 'imported_video.mp4');
+    const maxRetries = 5;
+
+    for (let attempt = 1; attempt <= maxRetries; attempt++) {
+      try {
+        setStatusStep(
+          attempt > 1
+            ? `${prefix}${isRtl ? `جاري استلام ملف الفيديو (محاولة ${attempt} من ${maxRetries})...` : `Downloading video file (attempt ${attempt} of ${maxRetries})...`}`
+            : `${prefix}${isRtl ? 'جاري استلام ملف الفيديو وفتحه في المحرر...' : 'Transferring video file to editor...'}`
+        );
+
+        const dlResp = await fetch(`/api/video/import-download/${jobId}`);
+        if (!dlResp.ok) throw new Error(`HTTP ${dlResp.status}`);
+
+        const disp = dlResp.headers.get('content-disposition');
+        if (disp && disp.includes('filename=')) {
+          const match = disp.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n"']*)['"]?/i);
+          if (match && match[1]) {
+            try {
+              finalFileName = decodeURIComponent(match[1]);
+            } catch {
+              finalFileName = match[1];
+            }
+          }
+        }
+
+        videoBlob = await dlResp.blob();
+        if (videoBlob && videoBlob.size > 1000) break;
+      } catch (dlErr: any) {
+        console.warn(`File download attempt ${attempt} failed:`, dlErr);
+        if (attempt === maxRetries) {
+          throw new Error(isRtl ? 'تعذر تنزيل الملف بعد اكتمال معالجته بسبب انقطاع الإنترنت. يرجى المحاولة ثانية.' : 'Failed to download file after multiple attempts.');
+        }
+        await new Promise(r => setTimeout(r, 2000));
+      }
+    }
+
+    if (!videoBlob) {
+      throw new Error(isRtl ? 'الملف الناتج فارغ أو غير صالح.' : 'Generated file is empty or corrupted.');
+    }
+
+    try {
+      const csrfToken = (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content || '';
+      fetch(`/api/video/import-cleanup/${jobId}`, {
+        method: 'POST',
+        headers: { 'X-CSRF-TOKEN': csrfToken }
+      }).catch(() => {});
+    } catch {}
+
+    const mimeType = quality === 'audio' ? 'audio/mp4' : 'video/mp4';
+    const importedFile = new File([videoBlob], finalFileName, { type: mimeType });
+
+    if (autoSaveToDevice) {
+      try {
+        const downloadUrl = URL.createObjectURL(videoBlob);
+        const a = document.createElement('a');
+        a.href = downloadUrl;
+        a.download = finalFileName;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(downloadUrl), 8000);
+      } catch {}
+    }
+
+    let trueDuration = fallbackDuration || completedData?.duration || 0;
+    try {
+      const probeVid = document.createElement('video');
+      probeVid.preload = 'metadata';
+      const blobUrl = URL.createObjectURL(videoBlob);
+      probeVid.src = blobUrl;
+      await new Promise<void>((res) => {
+        probeVid.onloadedmetadata = () => {
+          if (probeVid.duration && !isNaN(probeVid.duration) && probeVid.duration > 0) {
+            trueDuration = probeVid.duration;
+          }
+          URL.revokeObjectURL(blobUrl);
+          res();
+        };
+        probeVid.onerror = () => { URL.revokeObjectURL(blobUrl); res(); };
+        setTimeout(() => { URL.revokeObjectURL(blobUrl); res(); }, 2500);
+      });
+    } catch {}
+
+    onVideoImported(importedFile, trueDuration);
+  };
+
   const handleStartImport = async () => {
     if (!url.trim()) return;
 
+    const isPlaylist = Boolean(metadata?.is_playlist && metadata?.entries && metadata.entries.length > 0);
+    if (isPlaylist && selectedIds.size === 0) {
+      setError(isRtl ? 'يرجى تحديد فيديو واحد على الأقل للاستيراد.' : 'Please select at least one video to import.');
+      return;
+    }
+
     setIsDownloading(true);
     setError(null);
-    setProgress(5);
-    setStatusStep(isRtl ? 'جاري بدء مهمة التحميل في السيرفر...' : 'Starting download on server...');
+    setBatchLabel(null);
 
     try {
-      const startResp = await fetch('/api/video/import-start', {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'Accept': 'application/json',
-          'X-CSRF-TOKEN': (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content || ''
-        },
-        body: JSON.stringify({ 
-          url: url.trim(),
-          quality: quality
-        })
-      });
+      if (isPlaylist && metadata?.entries) {
+        const items = metadata.entries.filter(e => selectedIds.has(e.id));
+        const failedTitles: string[] = [];
 
-      const startData = await startResp.json();
-      if (!startResp.ok || !startData.job_id) {
-        throw new Error(startData.error || (isRtl ? 'تعذر بدء تحميل الفيديو من السيرفر.' : 'Failed to start download job.'));
-      }
-
-      const jobId = startData.job_id;
-
-      // Resilient Polling Loop
-      let isDone = false;
-      const startTime = Date.now();
-      const maxWaitMs = 15 * 60 * 1000; // 15 minutes max
-      let completedData: any = null;
-
-      while (!isDone) {
-        if (Date.now() - startTime > maxWaitMs) {
-          throw new Error(isRtl ? 'استغرق تحميل الفيديو وقتاً أطول من المتوقع.' : 'Video download timed out.');
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const label = `[${i + 1}/${items.length}]`;
+          setBatchLabel(`${label} ${item.title}`);
+          try {
+            await importSingleItem(item.url, item.title, item.duration || 0, item.referer || metadata.referer, label);
+          } catch (itemErr: any) {
+            console.error(`Batch item failed (${item.title}):`, itemErr);
+            failedTitles.push(`${item.title}: ${itemErr?.message || 'خطأ'}`);
+          }
         }
 
-        await new Promise(r => setTimeout(r, 1500));
-
-        try {
-          const pollResp = await fetch(`/api/video/import-status/${jobId}`);
-          if (!pollResp.ok) throw new Error(`HTTP ${pollResp.status}`);
-
-          const pollData = await pollResp.json();
-          setRetryNotice(null);
-
-          if (pollData.status === 'completed') {
-            isDone = true;
-            completedData = pollData;
-            setProgress(100);
-            setStatusStep(isRtl ? 'اكتمل التحميل! جاري استلام الملف للمحرر...' : 'Download completed! Transferring to editor...');
-            break;
-          }
-
-          if (pollData.status === 'failed') {
-            throw new Error(pollData.error || (isRtl ? 'فشل تحميل الفيديو في السيرفر.' : 'Server failed to download video.'));
-          }
-
-          setProgress(pollData.progress || 15);
-          if (pollData.step) setStatusStep(pollData.step);
-          if (pollData.speed) setSpeed(pollData.speed);
-          if (pollData.eta) setEta(pollData.eta);
-
-        } catch (pollErr: any) {
-          console.warn('Polling network fluctuation:', pollErr);
-          setRetryNotice(isRtl ? 'انقطع الاتصال مؤقتاً، السيرفر يواصل التحميل وجاري استئناف المتابعة...' : 'Connection dropped, server continues downloading. Reconnecting...');
-          await new Promise(r => setTimeout(r, 2000));
+        if (failedTitles.length > 0 && failedTitles.length === items.length) {
+          throw new Error(failedTitles[0]);
         }
+        onClose();
+      } else {
+        const targetUrl = metadata?.resolved_url || url.trim();
+        await importSingleItem(targetUrl, metadata?.title || 'imported_video', metadata?.duration || 0, metadata?.referer);
+        onClose();
       }
-
-      // Download file to browser as Blob with 5 retries
-      let videoBlob: Blob | null = null;
-      let finalFileName = completedData?.output_file || (metadata?.title ? `${metadata.title}.mp4` : 'imported_video.mp4');
-      const maxRetries = 5;
-
-      for (let attempt = 1; attempt <= maxRetries; attempt++) {
-        try {
-          setStatusStep(attempt > 1 
-            ? (isRtl ? `جاري استلام ملف الفيديو (محاولة ${attempt} من ${maxRetries})...` : `Downloading video file (attempt ${attempt} of ${maxRetries})...`)
-            : (isRtl ? 'جاري استلام ملف الفيديو وفتحه في المحرر...' : 'Transferring video file to editor...')
-          );
-
-          const dlResp = await fetch(`/api/video/import-download/${jobId}`);
-          if (!dlResp.ok) throw new Error(`HTTP ${dlResp.status}`);
-
-          // Read content-disposition header if available for exact filename
-          const disp = dlResp.headers.get('content-disposition');
-          if (disp && disp.includes('filename=')) {
-            const match = disp.match(/filename\*?=['"]?(?:UTF-\d['"]*)?([^;\r\n"']*)['"]?/i);
-            if (match && match[1]) {
-              try {
-                finalFileName = decodeURIComponent(match[1]);
-              } catch {
-                finalFileName = match[1];
-              }
-            }
-          }
-
-          videoBlob = await dlResp.blob();
-          if (videoBlob && videoBlob.size > 1000) {
-            break;
-          }
-        } catch (dlErr: any) {
-          console.warn(`File download attempt ${attempt} failed:`, dlErr);
-          if (attempt === maxRetries) {
-            throw new Error(isRtl ? 'تعذر تنزيل الملف بعد اكتمال معالجته بسبب انقطاع الإنترنت. يرجى المحاولة ثانية.' : 'Failed to download file after multiple attempts.');
-          }
-          await new Promise(r => setTimeout(r, 2000));
-        }
-      }
-
-      if (!videoBlob) {
-        throw new Error(isRtl ? 'الملف الناتج فارغ أو غير صالح.' : 'Generated file is empty or corrupted.');
-      }
-
-      // Immediately delete file from server storage to free disk space (since browser holds it in memory now)
-      try {
-        const csrfToken = (document.querySelector('meta[name="csrf-token"]') as HTMLMetaElement)?.content || '';
-        fetch(`/api/video/import-cleanup/${jobId}`, {
-          method: 'POST',
-          headers: { 'X-CSRF-TOKEN': csrfToken }
-        }).catch(e => console.warn('Server cleanup notice:', e));
-      } catch (cleanErr) {
-        // Non-blocking
-      }
-
-      const mimeType = quality === 'audio' ? 'audio/mp4' : 'video/mp4';
-      const importedFile = new File([videoBlob], finalFileName, { type: mimeType });
-
-      // Automatically save a local copy to user's device (Downloads) if requested
-      if (autoSaveToDevice) {
-        try {
-          const downloadUrl = URL.createObjectURL(videoBlob);
-          const a = document.createElement('a');
-          a.href = downloadUrl;
-          a.download = finalFileName;
-          document.body.appendChild(a);
-          a.click();
-          document.body.removeChild(a);
-          setTimeout(() => URL.revokeObjectURL(downloadUrl), 8000);
-        } catch (saveErr) {
-          console.warn('Auto-save to local disk notice:', saveErr);
-        }
-      }
-
-      // Probe true video duration from the loaded blob
-      let trueDuration = metadata?.duration || completedData?.duration || 0;
-      try {
-        const probeVid = document.createElement('video');
-        probeVid.preload = 'metadata';
-        const blobUrl = URL.createObjectURL(videoBlob);
-        probeVid.src = blobUrl;
-        await new Promise<void>((res) => {
-          probeVid.onloadedmetadata = () => {
-            if (probeVid.duration && !isNaN(probeVid.duration) && probeVid.duration > 0) {
-              trueDuration = probeVid.duration;
-            }
-            URL.revokeObjectURL(blobUrl);
-            res();
-          };
-          probeVid.onerror = () => {
-            URL.revokeObjectURL(blobUrl);
-            res();
-          };
-          setTimeout(() => {
-            URL.revokeObjectURL(blobUrl);
-            res();
-          }, 2500);
-        });
-      } catch (probeErr) {
-        console.warn('Video duration probe skipped:', probeErr);
-      }
-
-      onVideoImported(importedFile, trueDuration);
-      onClose();
-
     } catch (err: any) {
       console.error('Import process failed:', err);
       setError(err.message || (isRtl ? 'فشلت عملية الاستيراد.' : 'Import failed.'));
       setIsDownloading(false);
+    } finally {
+      setBatchLabel(null);
     }
   };
 
@@ -411,59 +479,126 @@ export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportMo
             </div>
           )}
 
-          {/* Video Metadata Card */}
+          {/* Video Metadata / Playlist Card */}
           {metadata && !isDownloading && (
             <div className="flex flex-col gap-4 p-4 rounded-2xl bg-bg-elevated border border-accent/30 shadow-lg relative overflow-hidden animate-fade-in">
-              <div className="flex gap-4">
-                {/* Thumbnail */}
-                <div className="w-28 h-20 rounded-xl overflow-hidden bg-black/40 shrink-0 relative border border-bg-border flex items-center justify-center">
-                  {metadata.thumbnail ? (
-                    <img 
-                      src={metadata.thumbnail} 
-                      alt={metadata.title} 
-                      className="w-full h-full object-cover" 
-                      crossOrigin="anonymous"
-                    />
-                  ) : (
-                    <Video className="w-8 h-8 text-text-muted" />
-                  )}
-                  {metadata.duration_formatted && (
-                    <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-mono text-white">
-                      {metadata.duration_formatted}
-                    </span>
-                  )}
-                </div>
+              {metadata.is_playlist && metadata.entries ? (
+                <div className="flex flex-col gap-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2">
+                        <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-accent/20 text-accent">
+                          {metadata.platform}
+                        </span>
+                        <span className="text-[11px] text-text-muted font-semibold">
+                          {isRtl ? `تم العثور على ${metadata.entries.length} فيديو` : `${metadata.entries.length} videos found`}
+                        </span>
+                      </div>
+                      <h3 className="text-sm font-bold text-text-primary truncate mt-1">
+                        {metadata.playlist_title}
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={toggleSelectAll}
+                      className="text-[11px] font-bold text-accent hover:underline shrink-0"
+                    >
+                      {selectedIds.size === metadata.entries.length
+                        ? (isRtl ? 'إلغاء التحديد' : 'Deselect All')
+                        : (isRtl ? 'تحديد الكل' : 'Select All')}
+                    </button>
+                  </div>
 
-                {/* Info */}
-                <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5">
-                  <div>
-                    <div className="flex items-center gap-2 mb-1">
-                      <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-accent/20 text-accent">
-                        {metadata.platform}
-                      </span>
-                      {metadata.uploader && (
-                        <span className="text-[11px] text-text-muted truncate max-w-[180px]">
-                          {metadata.uploader}
+                  <div className="max-h-52 overflow-y-auto flex flex-col gap-1.5 pr-1">
+                    {metadata.entries.map((entry) => {
+                      const checked = selectedIds.has(entry.id);
+                      return (
+                        <label
+                          key={entry.id}
+                          className={`flex items-center gap-2.5 p-2 rounded-xl border cursor-pointer transition-all ${
+                            checked
+                              ? 'bg-accent/10 border-accent/40 text-text-primary'
+                              : 'bg-bg-card border-bg-border text-text-muted hover:border-accent/20'
+                          }`}
+                        >
+                          <input
+                            type="checkbox"
+                            checked={checked}
+                            onChange={() => toggleSelectEntry(entry.id)}
+                            className="w-4 h-4 rounded accent-accent shrink-0"
+                          />
+                          <div className="w-12 h-8 rounded-lg overflow-hidden bg-black/40 shrink-0 flex items-center justify-center">
+                            {entry.thumbnail ? (
+                              <img src={entry.thumbnail} alt="" className="w-full h-full object-cover" crossOrigin="anonymous" />
+                            ) : (
+                              <Video className="w-4 h-4 text-text-muted" />
+                            )}
+                          </div>
+                          <span className="text-xs font-medium flex-1 truncate">{entry.title}</span>
+                          {entry.duration_formatted && (
+                            <span className="text-[10px] font-mono text-text-muted shrink-0">
+                              {entry.duration_formatted}
+                            </span>
+                          )}
+                        </label>
+                      );
+                    })}
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <div className="flex gap-4">
+                    {/* Thumbnail */}
+                    <div className="w-28 h-20 rounded-xl overflow-hidden bg-black/40 shrink-0 relative border border-bg-border flex items-center justify-center">
+                      {metadata.thumbnail ? (
+                        <img
+                          src={metadata.thumbnail}
+                          alt={metadata.title}
+                          className="w-full h-full object-cover"
+                          crossOrigin="anonymous"
+                        />
+                      ) : (
+                        <Video className="w-8 h-8 text-text-muted" />
+                      )}
+                      {metadata.duration_formatted && (
+                        <span className="absolute bottom-1 right-1 px-1.5 py-0.5 rounded bg-black/80 text-[10px] font-mono text-white">
+                          {metadata.duration_formatted}
                         </span>
                       )}
                     </div>
-                    <h3 className="text-sm font-bold text-text-primary line-clamp-2 leading-tight">
-                      {metadata.title}
-                    </h3>
-                  </div>
-                </div>
-              </div>
 
-              {/* Long video notice if > 30 minutes */}
-              {metadata.duration > 1800 && (
-                <div className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-500 text-[11px] font-medium">
-                  <span>⏳</span>
-                  <span>
-                    {isRtl 
-                      ? `هذا المقطع طويل (${metadata.duration_formatted}). قد يستغرق التحميل والتجهيز بضع دقائق إضافية.`
-                      : `Long video (${metadata.duration_formatted}). Processing may take a few extra minutes.`}
-                  </span>
-                </div>
+                    {/* Info */}
+                    <div className="flex-1 min-w-0 flex flex-col justify-between py-0.5">
+                      <div>
+                        <div className="flex items-center gap-2 mb-1">
+                          <span className="px-2 py-0.5 rounded-full text-[9px] font-bold uppercase tracking-wider bg-accent/20 text-accent">
+                            {metadata.platform}
+                          </span>
+                          {metadata.uploader && (
+                            <span className="text-[11px] text-text-muted truncate max-w-[180px]">
+                              {metadata.uploader}
+                            </span>
+                          )}
+                        </div>
+                        <h3 className="text-sm font-bold text-text-primary line-clamp-2 leading-tight">
+                          {metadata.title}
+                        </h3>
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Long video notice if > 30 minutes */}
+                  {(metadata.duration || 0) > 1800 && (
+                    <div className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-500/10 border border-amber-500/20 text-amber-500 text-[11px] font-medium">
+                      <span>⏳</span>
+                      <span>
+                        {isRtl
+                          ? `هذا المقطع طويل (${metadata.duration_formatted}). قد يستغرق التحميل والتجهيز بضع دقائق إضافية.`
+                          : `Long video (${metadata.duration_formatted}). Processing may take a few extra minutes.`}
+                      </span>
+                    </div>
+                  )}
+                </>
               )}
 
               {/* Quality Options */}
@@ -519,10 +654,17 @@ export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportMo
               <button
                 type="button"
                 onClick={handleStartImport}
-                className="w-full mt-1 py-3 px-4 rounded-xl bg-gradient-to-r from-accent to-accent-hover text-white text-sm font-bold transition-all shadow-lg shadow-accent/25 hover:shadow-accent/40 hover:scale-[1.01] active:scale-[0.99] flex items-center justify-center gap-2"
+                disabled={metadata.is_playlist && selectedIds.size === 0}
+                className="w-full mt-1 py-3 px-4 rounded-xl bg-gradient-to-r from-accent to-accent-hover text-white text-sm font-bold transition-all shadow-lg shadow-accent/25 hover:shadow-accent/40 hover:scale-[1.01] active:scale-[0.99] flex items-center justify-center gap-2 disabled:opacity-50"
               >
                 <Download className="w-4 h-4" />
-                <span>{isRtl ? 'تحميل واستيراد إلى المحرر' : 'Download & Import to Editor'}</span>
+                <span>
+                  {metadata.is_playlist
+                    ? (isRtl
+                        ? `تحميل واستيراد المحدد (${selectedIds.size})`
+                        : `Download & Import Selected (${selectedIds.size})`)
+                    : (isRtl ? 'تحميل واستيراد إلى المحرر' : 'Download & Import to Editor')}
+                </span>
               </button>
             </div>
           )}
@@ -530,6 +672,11 @@ export function UrlImportModal({ isOpen, onClose, onVideoImported }: UrlImportMo
           {/* Active Download Progress Box */}
           {isDownloading && (
             <div className="flex flex-col gap-3 p-5 rounded-2xl bg-bg-elevated border border-accent/40 shadow-xl animate-fade-in">
+              {batchLabel && (
+                <div className="text-[11px] font-bold text-accent truncate">
+                  {batchLabel}
+                </div>
+              )}
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-sm font-bold text-text-primary">
                   <Loader2 className="w-4 h-4 text-accent animate-spin" />

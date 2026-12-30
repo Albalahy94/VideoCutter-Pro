@@ -6,6 +6,24 @@
 
 ---
 
+## ✅ [2026-12-30] تحسين استيراد الروابط + دعم قوائم التشغيل وصفحات الفيديو المتعددة
+
+### التعديلات المُنفّذة
+1. **`laravel-app/scripts/download_url_job.py`**:
+   - دعم ملف `cookies.txt` اختياري (`YTDLP_COOKIES_FILE` أو `storage/app/ytdlp_cookies.txt`).
+   - دعم `--referer` و`User-Agent` للروابط المضمّنة (`.m3u8` / `.mp4`).
+   - fallback تلقائي بـ `player_client` بديل لليوتيوب (`android`, `ios`, `web`).
+   - fallback مباشر عبر **FFmpeg** لروابط `.m3u8` / `.mp4` / `.webm` لو فشل `yt-dlp`.
+   - رسائل خطأ عربية واضحة تميّز بين: DRM، تسجيل الدخول، CAPTCHA/حماية بوتات، 403/404، رابط غير مدعوم.
+2. **`laravel-app/app/Http/Controllers/VideoImportController.php`**:
+   - تحديث `fetchInfo` لاستخدام `--flat-playlist --playlist-end 50` لحصر كل الفيديوهات في أي قائمة تشغيل أو صفحة مدعومة.
+   - إضافة fallback لفحص HTML عادي لروابط `.mp4` / `.m3u8` / `.webm` المباشرة (بدون أي تخطي لحماية بوتات أو DRM).
+   - تمرير `referer` اختياري في `startDownload`.
+3. **`laravel-app/resources/js/Components/VideoCutter/UrlImportModal.tsx`**:
+   - عرض قائمة الفيديوهات المكتشفة مع checkboxes، زري **تحديد الكل / إلغاء التحديد**، وتحميل متسلسل لكل الفيديوهات المحددة مع تقدم واضح `[1/N]`.
+
+---
+
 ## ✅ [2026-12-30] دعم الفيديوهات الطويلة (حتى 60 دقيقة) بنظام التجزئة التلقائي + الوضع السريع (Fast/Ultra)
 
 ### المشكلة
