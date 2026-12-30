@@ -158,24 +158,39 @@ export default function Editor({ auth }: Props) {
     const selectedFiles = e.target.files;
     if (!selectedFiles || selectedFiles.length === 0) return;
 
-    // Process each file
+    // Process each file (fallback to duration=0 if browser cannot probe metadata e.g. MKV/HEVC)
     for (const f of Array.from(selectedFiles)) {
-      // We need duration. A dummy video element can get it.
       await new Promise<void>((resolve) => {
         const v = document.createElement('video');
         v.preload = 'metadata';
-        v.src = URL.createObjectURL(f);
+        const objectUrl = URL.createObjectURL(f);
+        let settled = false;
+        const finish = (dur: number, fallback = false) => {
+          if (settled) return;
+          settled = true;
+          URL.revokeObjectURL(objectUrl);
+          handleFileLoad(f, !isNaN(dur) && isFinite(dur) && dur > 0 ? dur : 0);
+          if (fallback) {
+            showToast(
+              isRtl
+                ? `تمت إضافة (${f.name}) لكن المتصفح لا يقرأ معاينته مباشرة — يمكنك معالجته وتصديره كالمعتاد.`
+                : `Added (${f.name}). Browser cannot preview its codec directly, but you can still process it.`,
+              'info'
+            );
+          }
+          resolve();
+        };
+        const timer = setTimeout(() => finish(0, true), 4000);
         v.onloadedmetadata = () => {
-          handleFileLoad(f, v.duration);
-          URL.revokeObjectURL(v.src);
-          resolve();
+          clearTimeout(timer);
+          finish(v.duration, false);
         };
-        // Handle potential errors (e.g. not a video or corrupted)
         v.onerror = () => {
-          showToast(`${isRtl ? 'فشل تحميل' : 'Failed to load'}: ${f.name}`, 'error');
-          URL.revokeObjectURL(v.src);
-          resolve();
+          clearTimeout(timer);
+          finish(0, true);
         };
+        v.src = objectUrl;
+        v.load();
       });
     }
 
@@ -745,7 +760,7 @@ export default function Editor({ auth }: Props) {
           type="file"
           ref={fileInputRef}
           className="hidden"
-          accept="video/*"
+          accept="video/*,.mp4,.mkv,.avi,.mov,.wmv,.flv,.webm,.m4v,.3gp,.ts,.mpg,.mpeg,.ogv"
           multiple
           onChange={handleFileChange}
         />

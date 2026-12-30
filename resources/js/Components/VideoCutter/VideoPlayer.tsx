@@ -6,6 +6,13 @@ import type { Segment, ProcessingMode, AspectRatio } from '../../types'
 import { useLanguage } from '../../Hooks/useLanguage'
 import { clsx } from 'clsx'
 
+const VIDEO_EXTENSIONS = /\.(mp4|mkv|avi|mov|wmv|flv|webm|m4v|3gp|ts|mpg|mpeg|ogv)$/i
+const VIDEO_ACCEPT = 'video/*,.mp4,.mkv,.avi,.mov,.wmv,.flv,.webm,.m4v,.3gp,.ts,.mpg,.mpeg,.ogv'
+
+function isLikelyVideoFile(f: File): boolean {
+  return f.type.startsWith('video/') || VIDEO_EXTENSIONS.test(f.name)
+}
+
 interface VideoPlayerProps {
   file: File | null
   currentTime: number
@@ -122,6 +129,7 @@ export function VideoPlayer({
     }
     const url = URL.createObjectURL(file)
     videoRef.current.src = url
+    videoRef.current.load()
     
     // Reset Audio Context and state on file change
     if (audioCtxRef.current) {
@@ -201,16 +209,28 @@ export function VideoPlayer({
 
 
   const loadFile = useCallback((f: File) => {
-    if (!f.type.startsWith('video/')) return
+    if (!isLikelyVideoFile(f)) return
     const url = URL.createObjectURL(f)
     const vid = document.createElement('video')
     vid.preload = 'metadata'
-    vid.onloadedmetadata = () => {
-      onFileLoad(f, vid.duration)
+    let settled = false
+    const finish = (dur: number) => {
+      if (settled) return
+      settled = true
       URL.revokeObjectURL(url)
+      onFileLoad(f, !isNaN(dur) && isFinite(dur) && dur > 0 ? dur : 0)
     }
-    vid.onerror = () => URL.revokeObjectURL(url)
+    const timer = setTimeout(() => finish(0), 4000)
+    vid.onloadedmetadata = () => {
+      clearTimeout(timer)
+      finish(vid.duration)
+    }
+    vid.onerror = () => {
+      clearTimeout(timer)
+      finish(0)
+    }
     vid.src = url
+    vid.load()
   }, [onFileLoad])
 
   const handleDrop = useCallback((e: React.DragEvent<HTMLDivElement>) => {
@@ -218,7 +238,7 @@ export function VideoPlayer({
     setIsDragOver(false)
     const files = Array.from(e.dataTransfer.files)
     files.forEach(f => {
-      if (f.type.startsWith('video/')) loadFile(f)
+      if (isLikelyVideoFile(f)) loadFile(f)
     })
   }, [loadFile])
 
@@ -233,7 +253,7 @@ export function VideoPlayer({
     const selectedFiles = e.target.files
     if (selectedFiles) {
       Array.from(selectedFiles).forEach(f => {
-        if (f.type.startsWith('video/')) loadFile(f)
+        if (isLikelyVideoFile(f)) loadFile(f)
       })
     }
     // Reset input so same file can be reloaded
@@ -381,7 +401,7 @@ export function VideoPlayer({
         <input
           ref={fileInputRef}
           type="file"
-          accept="video/*"
+          accept={VIDEO_ACCEPT}
           multiple
           className="hidden"
           onChange={handleFileInput}
