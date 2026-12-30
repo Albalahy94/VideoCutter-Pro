@@ -137,8 +137,9 @@ export function buildAudioFilter(
   }
 
   if (vocalIsolation === 'remove_music') {
-    // Pure studio vocal enhancement (warm bottom, subtle presence, absolutely no muffling)
-    aFilter = `highpass=f=80,equalizer=f=3000:width_type=h:width=1800:g=2.5,${aFilter}`;
+    // Server AI pipeline already runs Kim_Vocal_2 + RNNoise + afftdn + highpass=135Hz.
+    // Keep only a light presence boost so residual shimmer is never amplified.
+    aFilter = `equalizer=f=3000:width_type=h:width=1800:g=1.5,${aFilter}`;
   } else if (vocalIsolation === 'isolate_vocals') {
     // Music stem (already isolated cleanly by AI engine)
     aFilter = `${aFilter}`;
@@ -383,48 +384,83 @@ export async function processVideo(
       activeFFFiles.push(bgmFFName);
     }
 
-    // AI Audio Separation Engine (Async Background Queue + MDX-Net & Acoustic De-percussion)
+    // AI Audio Separation Engine (Chunked Server Queue: long videos up to 60 min)
     if (vocalIsolation === 'remove_music') {
-      // ===== GUARD: Check total segments duration before AI separation =====
+      // ===== GUARD: Generous safety cap — server auto-chunks audio into 5-min pieces =====
       const totalSegsDuration = segments.reduce((sum, seg) => sum + Math.max(0, seg.end - seg.start), 0);
-      const MAX_AI_DURATION_SECONDS = 15 * 60; // 15 minutes max for AI separation
+      const MAX_AI_DURATION_SECONDS = 60 * 60; // 60 minutes max (auto-chunked on server)
       if (totalSegsDuration > MAX_AI_DURATION_SECONDS) {
         const totalMin = Math.round(totalSegsDuration / 60);
         throw new Error(
           isRtl
-            ? `مجموع مدة المقاطع (${totalMin} دقيقة) يتجاوز الحد المسموح به لعزل الصوت بالذكاء الاصطناعي (15 دقيقة كحد أقصى). يرجى تقليل عدد المقاطع أو تقصير مدتها، أو إيقاف تأثير "إزالة الموسيقى" لفيديوهات بهذا الحجم.`
-            : `Total segments duration (${totalMin} min) exceeds the AI vocal isolation limit (max 15 min). Please reduce segments or disable "Remove Music" for long videos.`
+            ? `مجموع مدة المقاطع (${totalMin} دقيقة) يتجاوز الحد الأقصى الحالي لعزل الصوت بالذكاء الاصطناعي (60 دقيقة). يرجى تقسيم الفيديو إلى جزأين أو تقليل مدة المقاطع.`
+            : `Total segments duration (${totalMin} min) exceeds the AI vocal isolation limit (max 60 min). Please split the video into two parts.`
         );
       }
+
+      // Use 'fast' mode (Kim_Vocal_2 + RNNoise + afftdn + highpass 135Hz, ~4x faster) for long videos (>15 min)
+      // and 'ultra' mode (adds htdemucs_ft 4-stem for drums/duff/bass) for shorter videos.
+      const aiMode: 'fast' | 'ultra' = totalSegsDuration > 15 * 60 ? 'fast' : 'ultra';
       // =====================================================================
 
-      const labelMsg = isRtl 
-        ? 'جاري تجهيز مسار الصوت ونزع الموسيقى والدفوف والطبول 100%...' 
-        : 'Preparing audio & eliminating all music, duff & drums 100% via AI...';
-      
+      const labelMsg = isRtl
+        ? (totalSegsDuration > 5 * 60
+            ? 'جاري تجهيز مسار الصوت وتقسيمه لمعالجة الفيديوهات الطويلة على مراحل...'
+            : 'جاري تجهيز مسار الصوت ونزع الموسيقى والدفوف والطبول...')
+        : 'Preparing audio & eliminating music via chunked AI pipeline...';
+
       onProgress(labelMsg, 8);
 
       for (let i = 0; i < projectFiles.length; i++) {
         const pFile = projectFiles[i];
         const rawName = fileToFFName.get(pFile.id)!;
-        const audioExtractName = `audio_ext_${i}_${Date.now()}.wav`;
-        
+        const m4aExtractName = `audio_ext_${i}_${Date.now()}.m4a`;
+        const wavExtractName = `audio_ext_${i}_${Date.now()}.wav`;
+
         try {
           // Determine the maximum timestamp needed for this file's segments
           const fileSegs = segments.filter(s => s.fileId === pFile.id);
           const maxEnd = fileSegs.length > 0 ? Math.max(...fileSegs.map(s => s.end)) : 0;
-          
-          // Extract 44.1kHz stereo audio up to maxEnd (or full file if maxEnd <= 0)
-          // Preserving 1:1 timeline synchronization so all segments match their exact timestamps
-          const extractArgs = (maxEnd > 0)
-            ? ['-i', rawName, '-t', maxEnd.toString(), '-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2', audioExtractName]
-            : ['-i', rawName, '-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2', audioExtractName];
 
-          onProgress(isRtl ? `جاري استخراج مسار الصوت للملف ${i + 1}...` : `Extracting audio track for file ${i + 1}...`, 10);
-          await ffmpeg.exec(extractArgs);
-          const rawAudioData = await ffmpeg.readFile(audioExtractName);
-          const audioBlob = new Blob([rawAudioData], { type: 'audio/wav' });
-          await ffmpeg.deleteFile(audioExtractName).catch(() => {});
+          // Extract compressed M4A 192k stereo 44.1kHz (~7x smaller than WAV!)
+          // 30 min = ~43MB instead of ~303MB, avoiding upload limits & browser OOM.
+          onProgress(isRtl ? `جاري استخراج وضغط مسار الصوت للملف ${i + 1}...` : `Extracting compressed audio track for file ${i + 1}...`, 10);
+
+          let uploadFileName = 'input.m4a';
+          let uploadMime = 'audio/mp4';
+          let extractedPath = m4aExtractName;
+
+          const m4aArgs = (maxEnd > 0)
+            ? ['-i', rawName, '-t', maxEnd.toString(), '-vn', '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2', m4aExtractName]
+            : ['-i', rawName, '-vn', '-c:a', 'aac', '-b:a', '192k', '-ar', '44100', '-ac', '2', m4aExtractName];
+
+          await ffmpeg.exec(m4aArgs);
+          let rawAudioData: Uint8Array | null = null;
+          try {
+            const read = await ffmpeg.readFile(m4aExtractName);
+            if (read instanceof Uint8Array && read.byteLength > 1000) {
+              rawAudioData = read;
+            }
+          } catch {
+            rawAudioData = null;
+          }
+          await ffmpeg.deleteFile(m4aExtractName).catch(() => {});
+
+          // Fallback to WAV if AAC encoder failed in WASM
+          if (!rawAudioData) {
+            uploadFileName = 'input.wav';
+            uploadMime = 'audio/wav';
+            extractedPath = wavExtractName;
+            const wavArgs = (maxEnd > 0)
+              ? ['-i', rawName, '-t', maxEnd.toString(), '-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2', wavExtractName]
+              : ['-i', rawName, '-vn', '-acodec', 'pcm_s16le', '-ar', '44100', '-ac', '2', wavExtractName];
+            await ffmpeg.exec(wavArgs);
+            rawAudioData = (await ffmpeg.readFile(wavExtractName)) as Uint8Array;
+            await ffmpeg.deleteFile(wavExtractName).catch(() => {});
+          }
+          void extractedPath;
+
+          const audioBlob = new Blob([rawAudioData], { type: uploadMime });
 
           // 1. Resilient Upload with auto-retry up to 5 attempts
           let job_id: string | null = null;
@@ -433,13 +469,14 @@ export async function processVideo(
             try {
               const uploadMsg = upAttempt > 1
                 ? (isRtl ? `جاري إعادة رفع مسار الصوت إلى السيرفر (محاولة ${upAttempt} من ${maxUploadAttempts})...` : `Retrying audio upload (attempt ${upAttempt} of ${maxUploadAttempts})...`)
-                : (isRtl ? 'جاري رفع مسار الصوت وبدء عزل الموسيقى والدف والطبول بالذكاء الاصطناعي...' : 'Uploading audio to background AI separation queue...');
+                : (isRtl ? 'جاري رفع مسار الصوت وبدء عزل الموسيقى بالذكاء الاصطناعي...' : 'Uploading audio to background AI separation queue...');
               onProgress(uploadMsg, 12);
 
               const formData = new FormData();
-              formData.append('audio', audioBlob, 'input.wav');
+              formData.append('audio', audioBlob, uploadFileName);
               formData.append('stem', 'vocals');
               formData.append('model', 'UVR-MDX-NET-Inst_HQ_3.onnx');
+              formData.append('mode', aiMode);
 
               const startResp = await fetch('/api/ai/separate-audio-async', {
                 method: 'POST',
@@ -468,16 +505,22 @@ export async function processVideo(
           }
 
           // 2. Resilient Polling: Never aborts on internet disconnection!
-          // The server is processing the AI job independently in the background.
-          // If internet drops, we wait and keep polling until connection restores.
+          // Uses inactivity timeout (20 min with zero progress) + 3h hard ceiling so long videos finish safely.
           const startTime = Date.now();
-          const maxWaitMs = 1800000; // 30 minutes max
+          let lastActivityTime = Date.now();
+          let lastProgressValue = -1;
+          let lastUpdatedAt = 0;
+          const maxTotalWaitMs = 3 * 60 * 60 * 1000; // 3 hours hard ceiling
+          const maxIdleMs = 20 * 60 * 1000; // 20 minutes without any progress update
           let isDone = false;
-          let currentJobProgress = 20;
+          let currentJobProgress = 5;
 
           while (!isDone) {
-            if (Date.now() - startTime > maxWaitMs) {
-              throw new Error(isRtl ? 'استغرقت معالجة الذكاء الاصطناعي وقتاً أطول من المتوقع.' : 'AI separation timed out.');
+            if (Date.now() - startTime > maxTotalWaitMs) {
+              throw new Error(isRtl ? 'تجاوزت معالجة الذكاء الاصطناعي الحد الزمني الأقصى.' : 'AI separation exceeded maximum time limit.');
+            }
+            if (Date.now() - lastActivityTime > maxIdleMs) {
+              throw new Error(isRtl ? 'توقف السيرفر عن تحديث تقدم المعالجة لفترة طويلة.' : 'AI separation stalled without progress.');
             }
 
             await new Promise(res => setTimeout(res, 2500));
@@ -511,7 +554,15 @@ export async function processVideo(
               throw new Error(job.error || (isRtl ? 'فشلت معالجة الصوت في السيرفر.' : 'Server separation failed.'));
             }
 
-            currentJobProgress = job.progress || currentJobProgress;
+            const newProg = job.progress ?? currentJobProgress;
+            const newUpdated = job.updated_at ?? 0;
+            if (newProg !== lastProgressValue || (newUpdated && newUpdated !== lastUpdatedAt)) {
+              lastActivityTime = Date.now();
+              lastProgressValue = newProg;
+              lastUpdatedAt = newUpdated;
+            }
+
+            currentJobProgress = newProg;
             const exportPct = Math.round(12 + (currentJobProgress / 100) * 10);
             const stepText = job.step || (isRtl ? `جاري عزل الصوت ومسح الدفوف بالذكاء الاصطناعي... ${currentJobProgress}%` : `AI Separating... ${currentJobProgress}%`);
             onProgress(stepText, exportPct);

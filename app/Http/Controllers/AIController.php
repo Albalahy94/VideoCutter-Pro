@@ -200,13 +200,18 @@ class AIController extends Controller
     public function startAsyncSeparation(Request $request)
     {
         $request->validate([
-            'audio' => 'required|file|max:204800', // 200MB max
+            'audio' => 'required|file|max:204800', // 200MB max (compressed M4A = ~2+ hours of audio)
             'stem' => 'nullable|string|in:vocals,instrumental,both',
-            'model' => 'nullable|string'
+            'model' => 'nullable|string',
+            'mode' => 'nullable|string|in:fast,ultra',
         ]);
+
+        // Opportunistic cleanup of old AI job directories (> 6 hours old)
+        $this->cleanupOldJobs(6 * 3600);
 
         $stem = $request->input('stem', 'vocals');
         $model = $request->input('model', 'UVR-MDX-NET-Inst_HQ_3.onnx');
+        $mode = $request->input('mode', 'ultra');
         $file = $request->file('audio');
 
         $jobId = 'job_' . bin2hex(random_bytes(8));
@@ -215,13 +220,14 @@ class AIController extends Controller
             mkdir($jobDir, 0775, true);
         }
 
-        $extension = $file->getClientOriginalExtension() ?: 'wav';
+        $extension = $file->getClientOriginalExtension() ?: 'm4a';
         $file->move($jobDir, 'input.' . $extension);
 
         $statusData = [
             'job_id' => $jobId,
             'status' => 'processing',
             'progress' => 5,
+            'mode' => $mode,
             'step' => 'تم استلام الملف وجاري بدء المعالجة في السيرفر...',
             'error' => null,
             'output_file' => null,
@@ -252,19 +258,72 @@ class AIController extends Controller
         $escapedJobDir = escapeshellarg($jobDir);
         $escapedStem = escapeshellarg($stem);
         $escapedModel = escapeshellarg($model);
+        $escapedMode = escapeshellarg($mode);
         $logFile = escapeshellarg($jobDir . '/worker.log');
 
-        $cmd = "nohup {$pythonBin} " . escapeshellarg($scriptPath) . " --job_dir {$escapedJobDir} --stem {$escapedStem} --model {$escapedModel} > {$logFile} 2>&1 &";
+        $cmd = "nohup {$pythonBin} " . escapeshellarg($scriptPath) . " --job_dir {$escapedJobDir} --stem {$escapedStem} --model {$escapedModel} --mode {$escapedMode} > {$logFile} 2>&1 &";
 
-        Log::info('Dispatching async AI separation job', ['job_id' => $jobId, 'cmd' => $cmd]);
+        Log::info('Dispatching async AI separation job', ['job_id' => $jobId, 'mode' => $mode, 'cmd' => $cmd]);
         putenv('PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin');
         exec($cmd);
 
         return response()->json([
             'success' => true,
             'job_id' => $jobId,
+            'mode' => $mode,
             'status' => 'processing'
         ]);
+    }
+
+    /**
+     * Remove finished/stale AI job directories older than $maxAgeSeconds to protect VPS disk space.
+     */
+    private function cleanupOldJobs(int $maxAgeSeconds): void
+    {
+        $baseDir = storage_path('app/ai_jobs');
+        if (!is_dir($baseDir)) {
+            return;
+        }
+        $now = time();
+        foreach (scandir($baseDir) ?: [] as $entry) {
+            if (!str_starts_with($entry, 'job_')) {
+                continue;
+            }
+            $dir = $baseDir . DIRECTORY_SEPARATOR . $entry;
+            if (!is_dir($dir)) {
+                continue;
+            }
+            $mtime = @filemtime($dir) ?: $now;
+            if (($now - $mtime) <= $maxAgeSeconds) {
+                continue;
+            }
+            $statusPath = $dir . '/status.json';
+            if (file_exists($statusPath)) {
+                $status = json_decode(@file_get_contents($statusPath) ?: '{}', true);
+                if (($status['status'] ?? '') === 'processing') {
+                    $pid = $status['pid'] ?? null;
+                    if ($pid && file_exists("/proc/{$pid}")) {
+                        continue; // Never delete an actively running job
+                    }
+                }
+            }
+            $this->deleteDirectory($dir);
+        }
+    }
+
+    private function deleteDirectory(string $dir): void
+    {
+        if (!is_dir($dir)) {
+            return;
+        }
+        $items = new \RecursiveIteratorIterator(
+            new \RecursiveDirectoryIterator($dir, \RecursiveDirectoryIterator::SKIP_DOTS),
+            \RecursiveIteratorIterator::CHILD_FIRST
+        );
+        foreach ($items as $item) {
+            $item->isDir() ? @rmdir($item->getPathname()) : @unlink($item->getPathname());
+        }
+        @rmdir($dir);
     }
 
     /**
