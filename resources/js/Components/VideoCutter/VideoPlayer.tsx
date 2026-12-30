@@ -37,6 +37,8 @@ interface VideoPlayerProps {
   bgMusicVolume?: number
   onImportUrl?: () => void
   onConvertFile?: (file: File) => void
+  convertProgress?: number
+  convertStep?: string
 }
 
 const modeColor: Record<ProcessingMode, string> = {
@@ -52,7 +54,7 @@ export function VideoPlayer({
   onToggleMute, onSeek, onAdd, videoRef,
   aspectRatio, showSafeZones,
   backgroundMusic, bgMusicVolume = 1,
-  onImportUrl, onConvertFile
+  onImportUrl, onConvertFile, convertProgress = 0, convertStep = ''
 }: VideoPlayerProps) {
   const progressRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -197,7 +199,7 @@ export function VideoPlayer({
   const handleVideoError = useCallback(() => {
     const errCode = videoRef.current?.error?.code
     const detail = errCode === 4
-      ? (isRtl ? 'صيغة أو ترميز الفيديو (مثل HEVC/MKV/AVI) غير مدعوم مباشرة في المتصفح.' : 'Video codec/format is not natively supported by the browser.')
+      ? (isRtl ? 'ترميز الفيديو داخل الملف (حتى لو كان امتداده MP4) مثل HEVC/H.265 أو 10-bit أو صيغ MKV/AVI غير مدعوم مباشرة في المتصفح.' : 'The video codec inside this file (even if .mp4, e.g. HEVC/H.265, 10-bit, MKV/AVI) is not natively supported by the browser.')
       : (isRtl ? 'تعذر تشغيل هذا الفيديو داخل المتصفح.' : 'Could not play this video in the browser.')
     setPlaybackError(detail)
   }, [videoRef, isRtl])
@@ -329,20 +331,31 @@ export function VideoPlayer({
                     ? 'يمكنك تحويله الآن إلى MP4 (H.264) متوافق مع المتصفح ليظهر الفيديو ويعمل التقطيع والعزل فوراً.'
                     : 'Convert it to browser-compatible MP4 (H.264) to enable preview and editing.'}
                 </p>
-                {onConvertFile && (
+                {onConvertFile && !isConverting && (
                   <button
                     type="button"
-                    disabled={isConverting}
                     onClick={(e) => {
                       e.stopPropagation()
                       handleConvertClick()
                     }}
-                    className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-bold disabled:opacity-50"
+                    className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-bold"
                   >
-                    {isConverting
-                      ? (isRtl ? 'جاري التحويل...' : 'Converting...')
-                      : (isRtl ? 'تحويل للتشغيل في المتصفح (H.264)' : 'Convert for Browser (H.264)')}
+                    {isRtl ? 'تحويل للتشغيل في المتصفح (H.264)' : 'Convert for Browser (H.264)'}
                   </button>
+                )}
+                {isConverting && (
+                  <div className="w-full max-w-sm flex flex-col gap-2 mt-1">
+                    <div className="flex items-center justify-between text-xs text-white/90 font-semibold">
+                      <span className="truncate">{convertStep || (isRtl ? 'جاري التحويل...' : 'Converting...')}</span>
+                      <span className="font-mono text-accent-light shrink-0">{convertProgress}%</span>
+                    </div>
+                    <div className="w-full h-2.5 rounded-full bg-white/15 overflow-hidden">
+                      <div
+                        className="h-full rounded-full bg-accent transition-all duration-300"
+                        style={{ width: `${Math.max(4, convertProgress)}%` }}
+                      />
+                    </div>
+                  </div>
                 )}
               </div>
             )}

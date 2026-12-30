@@ -56,6 +56,8 @@ export default function Editor({ auth }: Props) {
   const videoAnalysis = useVideoAnalysis(isRtl ? 'ar' : 'en');
   const [needsSurvey, setNeedsSurvey] = useState(false);
   const [isAutoCutting, setIsAutoCutting] = useState(false);
+  const [convertProgress, setConvertProgress] = useState<number>(0);
+  const [convertStep, setConvertStep] = useState<string>('');
   const [includeSubtitles, setIncludeSubtitles] = useState(false);
   const isMobile = typeof window !== 'undefined' && /iPhone|iPad|iPod|Android/i.test(navigator.userAgent);
   const [activeTab, setActiveTab] = useState<'media' | 'cut' | 'effects' | 'text' | 'audio' | 'export'>('cut');
@@ -396,13 +398,43 @@ export default function Editor({ auth }: Props) {
   };
 
   const handleConvertForBrowser = useCallback(async (rawFile: File) => {
+    let ff: Awaited<ReturnType<typeof getFFmpeg>> | null = null;
+    let logHandler: (({ message }: { message: string }) => void) | null = null;
     try {
-      showToast(isRtl ? 'جاري تحميل محرك التحويل وتحويل الفيديو لـ MP4 (H.264)...' : 'Converting video to MP4 (H.264)...', 'info', true);
-      const ff = await getFFmpeg();
+      setConvertProgress(5);
+      setConvertStep(isRtl ? 'جاري تحميل محرك التحويل...' : 'Loading converter engine...');
+      ff = await getFFmpeg();
+
       const inExt = rawFile.name.split('.').pop() || 'mp4';
       const inName = `conv_in_${Date.now()}.${inExt}`;
       const outName = `conv_out_${Date.now()}.mp4`;
+
+      setConvertProgress(10);
+      setConvertStep(isRtl ? 'جاري قراءة الملف وتجهيزه...' : 'Preparing file...');
       await ff.writeFile(inName, await fetchFile(rawFile));
+
+      let totalSec = 0;
+      const toSeconds = (s: string) => {
+        const [h, m, sec] = s.split(':').map(parseFloat);
+        return (h * 3600) + (m * 60) + sec;
+      };
+      logHandler = ({ message }: { message: string }) => {
+        const durMatch = message.match(/Duration:\s*(\d{2}:\d{2}:\d{2}\.\d{2})/);
+        if (durMatch && totalSec <= 0) {
+          totalSec = toSeconds(durMatch[1]);
+        }
+        const timeMatch = message.match(/time=\s*(\d{2}:\d{2}:\d{2}\.\d{2})/);
+        if (timeMatch && totalSec > 0) {
+          const elapsed = toSeconds(timeMatch[1]);
+          const pct = Math.min(96, Math.max(15, Math.round(15 + (elapsed / totalSec) * 80)));
+          setConvertProgress(pct);
+          setConvertStep(isRtl ? `جاري تحويل الفيديو إلى MP4 (H.264)... ${pct}%` : `Converting to MP4 (H.264)... ${pct}%`);
+        }
+      };
+      ff.on('log', logHandler);
+
+      setConvertProgress(15);
+      setConvertStep(isRtl ? 'جاري تحويل الفيديو إلى MP4 (H.264)...' : 'Converting video to MP4 (H.264)...');
       await ff.exec([
         '-i', inName,
         '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p',
@@ -410,26 +442,36 @@ export default function Editor({ auth }: Props) {
         '-movflags', '+faststart',
         outName
       ]);
+
+      setConvertProgress(97);
+      setConvertStep(isRtl ? 'جاري تجهيز الفيديو المحوّل للمشغّل...' : 'Finalizing converted video...');
       const data = await ff.readFile(outName);
       await ff.deleteFile(inName).catch(() => {});
       await ff.deleteFile(outName).catch(() => {});
+
       const baseName = rawFile.name.replace(/\.[^/.]+$/, '');
       const converted = new File([data], `${baseName}_h264.mp4`, { type: 'video/mp4' });
       const dur = await new Promise<number>((res) => {
         const v = document.createElement('video');
         v.preload = 'metadata';
         const u = URL.createObjectURL(converted);
-        const t = setTimeout(() => { URL.revokeObjectURL(u); res(0); }, 4000);
-        v.onloadedmetadata = () => { clearTimeout(t); const d = v.duration; URL.revokeObjectURL(u); res(d > 0 ? d : 0); };
-        v.onerror = () => { clearTimeout(t); URL.revokeObjectURL(u); res(0); };
+        const t = setTimeout(() => { URL.revokeObjectURL(u); res(totalSec > 0 ? totalSec : 0); }, 4000);
+        v.onloadedmetadata = () => { clearTimeout(t); const d = v.duration; URL.revokeObjectURL(u); res(d > 0 ? d : (totalSec > 0 ? totalSec : 0)); };
+        v.onerror = () => { clearTimeout(t); URL.revokeObjectURL(u); res(totalSec > 0 ? totalSec : 0); };
         v.src = u;
         v.load();
       });
+
+      setConvertProgress(100);
       if (project.activeFileId) project.removeFile(project.activeFileId);
       handleFileLoad(converted, dur);
     } catch (e: any) {
       console.error('[Convert Error]', e);
       showToast(isRtl ? 'تعذر تحويل الفيديو داخل المتصفح. جرّب رفع نسخة MP4 (H.264).' : 'Browser conversion failed. Try an MP4 (H.264) file.', 'error');
+    } finally {
+      if (ff && logHandler) ff.off('log', logHandler);
+      setConvertProgress(0);
+      setConvertStep('');
     }
   }, [isRtl, showToast, project, handleFileLoad]);
 
@@ -493,6 +535,8 @@ export default function Editor({ auth }: Props) {
               onAdd={project.addSegment}
               onImportUrl={() => setShowUrlImport(true)}
               onConvertFile={handleConvertForBrowser}
+              convertProgress={convertProgress}
+              convertStep={convertStep}
             />
             <Timeline
               segments={project.segments}
