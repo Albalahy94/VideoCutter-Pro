@@ -22,7 +22,8 @@ import { useFFmpeg } from '../Hooks/useFFmpeg';
 import { useLanguage } from '../Hooks/useLanguage';
 import { useVideoAnalysis } from '../Hooks/useVideoAnalysis';
 import { initGoogleDrive, pickFileFromDrive, saveFileToDrive, disconnectDrive } from '../Lib/google-drive-v2';
-import { detectSilence } from '../Lib/ffmpeg-utils';
+import { detectSilence, getFFmpeg } from '../Lib/ffmpeg-utils';
+import { fetchFile } from '@ffmpeg/util';
 import type { Segment } from '../types';
 import axios from 'axios';
 
@@ -394,6 +395,44 @@ export default function Editor({ auth }: Props) {
     }
   };
 
+  const handleConvertForBrowser = useCallback(async (rawFile: File) => {
+    try {
+      showToast(isRtl ? 'جاري تحميل محرك التحويل وتحويل الفيديو لـ MP4 (H.264)...' : 'Converting video to MP4 (H.264)...', 'info', true);
+      const ff = await getFFmpeg();
+      const inExt = rawFile.name.split('.').pop() || 'mp4';
+      const inName = `conv_in_${Date.now()}.${inExt}`;
+      const outName = `conv_out_${Date.now()}.mp4`;
+      await ff.writeFile(inName, await fetchFile(rawFile));
+      await ff.exec([
+        '-i', inName,
+        '-c:v', 'libx264', '-preset', 'ultrafast', '-crf', '24', '-pix_fmt', 'yuv420p',
+        '-c:a', 'aac', '-b:a', '128k',
+        '-movflags', '+faststart',
+        outName
+      ]);
+      const data = await ff.readFile(outName);
+      await ff.deleteFile(inName).catch(() => {});
+      await ff.deleteFile(outName).catch(() => {});
+      const baseName = rawFile.name.replace(/\.[^/.]+$/, '');
+      const converted = new File([data], `${baseName}_h264.mp4`, { type: 'video/mp4' });
+      const dur = await new Promise<number>((res) => {
+        const v = document.createElement('video');
+        v.preload = 'metadata';
+        const u = URL.createObjectURL(converted);
+        const t = setTimeout(() => { URL.revokeObjectURL(u); res(0); }, 4000);
+        v.onloadedmetadata = () => { clearTimeout(t); const d = v.duration; URL.revokeObjectURL(u); res(d > 0 ? d : 0); };
+        v.onerror = () => { clearTimeout(t); URL.revokeObjectURL(u); res(0); };
+        v.src = u;
+        v.load();
+      });
+      if (project.activeFileId) project.removeFile(project.activeFileId);
+      handleFileLoad(converted, dur);
+    } catch (e: any) {
+      console.error('[Convert Error]', e);
+      showToast(isRtl ? 'تعذر تحويل الفيديو داخل المتصفح. جرّب رفع نسخة MP4 (H.264).' : 'Browser conversion failed. Try an MP4 (H.264) file.', 'error');
+    }
+  }, [isRtl, showToast, project, handleFileLoad]);
+
   const handleAddAllFilesAsSegments = useCallback(() => {
     project.files.forEach(f => {
       // Avoid duplicates if same file already covers whole duration? 
@@ -453,6 +492,7 @@ export default function Editor({ auth }: Props) {
               onSeek={seek}
               onAdd={project.addSegment}
               onImportUrl={() => setShowUrlImport(true)}
+              onConvertFile={handleConvertForBrowser}
             />
             <Timeline
               segments={project.segments}

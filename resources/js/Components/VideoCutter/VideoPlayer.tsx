@@ -36,6 +36,7 @@ interface VideoPlayerProps {
   backgroundMusic?: File | null
   bgMusicVolume?: number
   onImportUrl?: () => void
+  onConvertFile?: (file: File) => void
 }
 
 const modeColor: Record<ProcessingMode, string> = {
@@ -51,7 +52,7 @@ export function VideoPlayer({
   onToggleMute, onSeek, onAdd, videoRef,
   aspectRatio, showSafeZones,
   backgroundMusic, bgMusicVolume = 1,
-  onImportUrl
+  onImportUrl, onConvertFile
 }: VideoPlayerProps) {
   const progressRef = useRef<HTMLDivElement>(null)
   const fileInputRef = useRef<HTMLInputElement>(null)
@@ -59,10 +60,13 @@ export function VideoPlayer({
   const [dragStart, setDragStart] = useState<number | null>(null)
   const [dragEnd, setDragEnd] = useState<number | null>(null)
   const [isDragging, setIsDragging] = useState(false)
+  const [playbackError, setPlaybackError] = useState<string | null>(null)
+  const [isConverting, setIsConverting] = useState(false)
   const { isRtl } = useLanguage()
 
   const gainNodeRef = useRef<GainNode | null>(null)
   const audioCtxRef = useRef<AudioContext | null>(null)
+  const mediaSourceRef = useRef<MediaElementAudioSourceNode | null>(null)
   const bgAudioRef = useRef<HTMLAudioElement | null>(null)
 
   // Handle Background Music Sync
@@ -123,6 +127,7 @@ export function VideoPlayer({
 
   // Handle video source change
   useEffect(() => {
+    setPlaybackError(null)
     if (!videoRef.current || !file) {
         if (!file && videoRef.current) videoRef.current.src = "";
         return;
@@ -130,22 +135,11 @@ export function VideoPlayer({
     const url = URL.createObjectURL(file)
     videoRef.current.src = url
     videoRef.current.load()
-    
-    // Reset Audio Context and state on file change
-    if (audioCtxRef.current) {
-        audioCtxRef.current.close().catch(() => {})
-        audioCtxRef.current = null
-        gainNodeRef.current = null
-    }
 
-    // Auto-play when a new file is loaded as per user request for "automatic" flow
-    // We wait a tiny bit for the metadata to be ready
     const timer = setTimeout(() => {
       if (videoRef.current && file) {
-        initAudioCtx(); // Ensure audio context is ready for boost
+        initAudioCtx();
         videoRef.current.play().catch(err => {
-          // Auto-play might be blocked by browser policy without user gesture
-          // but since they just clicked "+" or dropped a file, it usually works.
           console.log("Auto-play blocked or failed", err);
         });
       }
@@ -174,24 +168,50 @@ export function VideoPlayer({
   }, [audioBoost])
 
   const initAudioCtx = useCallback(() => {
-    if (!videoRef.current || audioCtxRef.current) return
-    
+    if (!videoRef.current) return
+    if (audioCtxRef.current) {
+      if (audioCtxRef.current.state === 'suspended') {
+        audioCtxRef.current.resume().catch(() => {})
+      }
+      return
+    }
+
     try {
         const AudioContextClass = (window.AudioContext || (window as any).webkitAudioContext)
         const ctx = new AudioContextClass()
         const source = ctx.createMediaElementSource(videoRef.current)
         const gain = ctx.createGain()
-        
+
         gain.gain.value = audioBoost
         source.connect(gain)
         gain.connect(ctx.destination)
-        
+
         audioCtxRef.current = ctx
+        mediaSourceRef.current = source
         gainNodeRef.current = gain
     } catch (err) {
         console.error('AudioContext init failed', err)
     }
   }, [videoRef, audioBoost])
+
+  const handleVideoError = useCallback(() => {
+    const errCode = videoRef.current?.error?.code
+    const detail = errCode === 4
+      ? (isRtl ? 'صيغة أو ترميز الفيديو (مثل HEVC/MKV/AVI) غير مدعوم مباشرة في المتصفح.' : 'Video codec/format is not natively supported by the browser.')
+      : (isRtl ? 'تعذر تشغيل هذا الفيديو داخل المتصفح.' : 'Could not play this video in the browser.')
+    setPlaybackError(detail)
+  }, [videoRef, isRtl])
+
+  const handleConvertClick = useCallback(async () => {
+    if (!file || !onConvertFile || isConverting) return
+    setIsConverting(true)
+    try {
+      await onConvertFile(file)
+      setPlaybackError(null)
+    } finally {
+      setIsConverting(false)
+    }
+  }, [file, onConvertFile, isConverting])
 
   const handleVideoLoad = useCallback(() => {
     if (!videoRef.current || !file) return
@@ -293,12 +313,39 @@ export function VideoPlayer({
               className="w-full h-full object-contain no-transition"
               muted={isMuted}
               onLoadedMetadata={handleVideoLoad}
+              onError={handleVideoError}
               onTimeUpdate={handleTimeUpdate}
               onEnded={onPause}
               onPlay={onPlay}
               onPause={onPause}
               playsInline
             />
+            {playbackError && (
+              <div className="absolute inset-0 z-20 bg-black/90 flex flex-col items-center justify-center gap-3 p-6 text-center">
+                <Film className="w-10 h-10 text-amber-400" />
+                <p className="text-sm font-bold text-white">{playbackError}</p>
+                <p className="text-xs text-white/70 max-w-md">
+                  {isRtl
+                    ? 'يمكنك تحويله الآن إلى MP4 (H.264) متوافق مع المتصفح ليظهر الفيديو ويعمل التقطيع والعزل فوراً.'
+                    : 'Convert it to browser-compatible MP4 (H.264) to enable preview and editing.'}
+                </p>
+                {onConvertFile && (
+                  <button
+                    type="button"
+                    disabled={isConverting}
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      handleConvertClick()
+                    }}
+                    className="px-4 py-2 rounded-xl bg-accent hover:bg-accent-hover text-white text-xs font-bold disabled:opacity-50"
+                  >
+                    {isConverting
+                      ? (isRtl ? 'جاري التحويل...' : 'Converting...')
+                      : (isRtl ? 'تحويل للتشغيل في المتصفح (H.264)' : 'Convert for Browser (H.264)')}
+                  </button>
+                )}
+              </div>
+            )}
             {/* Click to play/pause overlay */}
             <div
               className="absolute inset-0"
