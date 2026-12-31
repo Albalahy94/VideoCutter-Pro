@@ -24,6 +24,7 @@ single sample-accurate output file.
 """
 
 import argparse
+import fcntl
 import gc
 import json
 import logging
@@ -34,6 +35,13 @@ import subprocess
 import sys
 import time
 
+# Limit CPU thread pools so ONNX/PyTorch never explode RAM on a 2-CPU shared VPS
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
+os.environ.setdefault("TORCH_NUM_THREADS", "1")
+
 # Ensure standard system binaries & FFmpeg are in PATH
 if 'PATH' not in os.environ or not os.environ['PATH']:
     os.environ['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
@@ -41,7 +49,7 @@ else:
     if '/usr/bin' not in os.environ['PATH']:
         os.environ['PATH'] += ':/usr/bin:/usr/local/bin'
 
-CHUNK_SECONDS = 300  # 5 minutes per chunk for safe RAM & granular progress
+CHUNK_SECONDS = 120  # 2 minutes per chunk to keep peak RAM safely under OOM threshold
 
 
 def update_status(job_dir, status, progress, step="", error=None, output_file=None,
@@ -268,12 +276,22 @@ def process_single_chunk(chunk_wav, out_clean_wav, work_dir, model_dir, mode,
         )
         print(f"[Chunk {chunk_idx}/{total_chunks}] Pass 1 ({pass1_model}) ...")
 
+        mdx_kwargs = {
+            "mdx_params": {
+                "hop_length": 1024,
+                "segment_size": 128,
+                "overlap": 0.25,
+                "batch_size": 1,
+                "enable_denoise": False,
+            }
+        }
         vocals_p1 = run_separator(
             input_path=chunk_wav,
             output_dir=pass1_dir,
             model_dir=model_dir,
             model_filename=pass1_model,
             stem_hint="vocals",
+            extra_kwargs=mdx_kwargs,
         )
         if not vocals_p1 or not os.path.exists(vocals_p1):
             raise RuntimeError(f"فشل نموذج العزل في الجزء {chunk_idx}.")
@@ -379,7 +397,21 @@ def main():
 
     mode = args.mode
 
+    # Serialize AI jobs via file lock so concurrent requests never trigger Linux OOM killer
+    lock_path = os.path.join(os.path.dirname(job_dir), ".ai_worker.lock")
+    lock_fh = open(lock_path, "w")
     try:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            update_status(
+                job_dir, "processing", 5,
+                step="في انتظار انتهاء مهمة عزل أخرى جارية حالياً لحماية ذاكرة السيرفر...",
+                mode=mode
+            )
+            print("[Queue] Another AI job is running; waiting for lock ...")
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+
         duration = get_audio_duration(input_path)
         print(f"[Job] Input: {input_path}, duration={duration:.1f}s, mode={mode}")
 
@@ -484,6 +516,12 @@ def main():
         print(f"Job failed: {error_msg}")
         update_status(job_dir, "failed", 0, error=error_msg, mode=mode)
         sys.exit(1)
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+            lock_fh.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
