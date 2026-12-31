@@ -411,9 +411,21 @@ export async function processVideo(
 
       onProgress(labelMsg, 8);
 
-      for (let i = 0; i < projectFiles.length; i++) {
-        const pFile = projectFiles[i];
+      const cleanedBySignature = new Map<string, string>();
+      const neededFiles = projectFiles.filter(pf => segments.some(s => s.fileId === pf.id));
+
+      for (let i = 0; i < neededFiles.length; i++) {
+        const pFile = neededFiles[i];
         const rawName = fileToFFName.get(pFile.id)!;
+        const fileSig = `${pFile.file.size}_${pFile.file.lastModified}_${pFile.file.name}`;
+
+        // Reuse already-cleaned muxed video if an identical file was already processed in this export
+        if (cleanedBySignature.has(fileSig)) {
+          fileToFFName.set(pFile.id, cleanedBySignature.get(fileSig)!);
+          onProgress(isRtl ? `تم إعادة استخدام الصوت المعزول للملف ${i + 1} تلقائياً.` : `Reusing separated audio for duplicate file ${i + 1}.`, 25);
+          continue;
+        }
+
         const m4aExtractName = `audio_ext_${i}_${Date.now()}.m4a`;
         const wavExtractName = `audio_ext_${i}_${Date.now()}.wav`;
 
@@ -698,6 +710,7 @@ export async function processVideo(
           ]);
 
           fileToFFName.set(pFile.id, cleanMuxedName);
+          cleanedBySignature.set(fileSig, cleanMuxedName);
           activeFFFiles.push(cleanMuxedName);
           onProgress(isRtl ? 'تم عزل الصوت ومسح الموسيقى والدف بنجاح 100%!' : 'AI separation completed successfully!', 25);
         } catch (aiErr: any) {

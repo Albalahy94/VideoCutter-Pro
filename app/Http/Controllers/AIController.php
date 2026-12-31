@@ -221,13 +221,47 @@ class AIController extends Controller
         }
 
         $extension = $file->getClientOriginalExtension() ?: 'm4a';
+        $inputPath = $jobDir . '/input.' . $extension;
         $file->move($jobDir, 'input.' . $extension);
+
+        // Cache hit: reuse completed clean_vocals if identical audio + mode was already processed
+        $inputHash = @hash_file('sha256', $inputPath) ?: null;
+        if ($inputHash) {
+            $cachedOutput = $this->findCachedSeparation($inputHash, $mode, $jobId);
+            if ($cachedOutput && file_exists($cachedOutput)) {
+                $cachedName = basename($cachedOutput);
+                @copy($cachedOutput, $jobDir . '/' . $cachedName);
+                $statusData = [
+                    'job_id' => $jobId,
+                    'status' => 'completed',
+                    'progress' => 100,
+                    'mode' => $mode,
+                    'input_hash' => $inputHash,
+                    'cached' => true,
+                    'step' => 'تم العثور على نسخة معزولة جاهزة لنفس الصوت وتم استخدامها فوراً!',
+                    'error' => null,
+                    'output_file' => $cachedName,
+                    'created_at' => time(),
+                    'updated_at' => time()
+                ];
+                file_put_contents($jobDir . '/status.json', json_encode($statusData, JSON_UNESCAPED_UNICODE));
+                Log::info('AI separation cache hit', ['job_id' => $jobId, 'mode' => $mode, 'hash' => $inputHash]);
+                return response()->json([
+                    'success' => true,
+                    'job_id' => $jobId,
+                    'mode' => $mode,
+                    'cached' => true,
+                    'status' => 'completed'
+                ]);
+            }
+        }
 
         $statusData = [
             'job_id' => $jobId,
             'status' => 'processing',
             'progress' => 5,
             'mode' => $mode,
+            'input_hash' => $inputHash,
             'step' => 'تم استلام الملف وجاري بدء المعالجة في السيرفر...',
             'error' => null,
             'output_file' => null,
@@ -273,6 +307,49 @@ class AIController extends Controller
             'mode' => $mode,
             'status' => 'processing'
         ]);
+    }
+
+    /**
+     * Find an existing completed AI separation output matching the same input SHA-256 hash and mode.
+     */
+    private function findCachedSeparation(string $inputHash, string $mode, string $excludeJobId): ?string
+    {
+        $baseDir = storage_path('app/ai_jobs');
+        if (!is_dir($baseDir)) {
+            return null;
+        }
+        foreach (scandir($baseDir) ?: [] as $entry) {
+            if (!str_starts_with($entry, 'job_') || $entry === $excludeJobId) {
+                continue;
+            }
+            $dir = $baseDir . DIRECTORY_SEPARATOR . $entry;
+            $statusPath = $dir . '/status.json';
+            if (!is_dir($dir) || !file_exists($statusPath)) {
+                continue;
+            }
+            $status = json_decode(@file_get_contents($statusPath) ?: '{}', true);
+            if (($status['status'] ?? '') !== 'completed') {
+                continue;
+            }
+            if (($status['mode'] ?? 'ultra') !== $mode) {
+                continue;
+            }
+            $existingHash = $status['input_hash'] ?? null;
+            if (!$existingHash) {
+                $inputs = glob($dir . '/input.*');
+                if (!empty($inputs)) {
+                    $existingHash = @hash_file('sha256', $inputs[0]) ?: null;
+                }
+            }
+            if ($existingHash === $inputHash) {
+                $outFile = $status['output_file'] ?? 'clean_vocals.m4a';
+                $outPath = $dir . '/' . $outFile;
+                if (is_file($outPath) && filesize($outPath) > 1000) {
+                    return $outPath;
+                }
+            }
+        }
+        return null;
     }
 
     /**
