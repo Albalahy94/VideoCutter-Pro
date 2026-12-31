@@ -35,12 +35,12 @@ import subprocess
 import sys
 import time
 
-# Limit CPU thread pools so ONNX/PyTorch never explode RAM on a 2-CPU shared VPS
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("MKL_NUM_THREADS", "1")
-os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
-os.environ.setdefault("NUMEXPR_NUM_THREADS", "1")
-os.environ.setdefault("TORCH_NUM_THREADS", "1")
+# Use 2 threads for CPU speed while keeping batch_size=1 and 120s chunks for safe RAM
+os.environ.setdefault("OMP_NUM_THREADS", "2")
+os.environ.setdefault("MKL_NUM_THREADS", "2")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "2")
+os.environ.setdefault("NUMEXPR_NUM_THREADS", "2")
+os.environ.setdefault("TORCH_NUM_THREADS", "2")
 
 # Ensure standard system binaries & FFmpeg are in PATH
 if 'PATH' not in os.environ or not os.environ['PATH']:
@@ -279,7 +279,7 @@ def process_single_chunk(chunk_wav, out_clean_wav, work_dir, model_dir, mode,
         mdx_kwargs = {
             "mdx_params": {
                 "hop_length": 1024,
-                "segment_size": 128,
+                "segment_size": 256,
                 "overlap": 0.25,
                 "batch_size": 1,
                 "enable_denoise": False,
